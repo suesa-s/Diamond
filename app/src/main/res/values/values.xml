@@ -1,0 +1,198 @@
+package com.diamond.mouse
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.accessibilityservice.GestureDescription.StrokeDescription
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.abs
+
+private fun Context.prefs() = getSharedPreferences("p", 0)
+private fun Context.sens() = prefs().getFloat("sens", 0.4f)
+
+class MainActivity : Activity() {
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        val d = resources.displayMetrics.density
+        val pad = (24 * d).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad * 2, pad, pad)
+        }
+        fun tv(t: String, size: Float, c: Int) = TextView(this).apply {
+            text = t; textSize = size; setTextColor(c)
+            setPadding(0, pad / 2, 0, pad / 2)
+        }
+        root.addView(tv("💎 Diamond Mouse", 28f, Color.parseColor("#7FE9FF")))
+        val value = tv("", 16f, Color.WHITE)
+        fun show(s: Float) { value.text = "Sensibilidade: %.1f (baixa = menor)".format(s) }
+        show(sens())
+        root.addView(value)
+        root.addView(SeekBar(this).apply {
+            max = 29
+            progress = (sens() * 10).toInt() - 1
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) {
+                    val v = (p + 1) / 10f
+                    prefs().edit().putFloat("sens", v).apply()
+                    show(v)
+                }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) {}
+            })
+        })
+        root.addView(Button(this).apply {
+            text = "1) Ativar serviço de acessibilidade"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        })
+        root.addView(Button(this).apply {
+            text = "2) Ligar / desligar mouse"
+            setOnClickListener {
+                val s = MouseService.instance
+                if (s == null) Toast.makeText(context, "Ative o serviço no passo 1", Toast.LENGTH_LONG).show()
+                else s.toggle()
+            }
+        })
+        root.addView(tv("Abra o jogo, ligue o mouse e use. ESC desliga.", 14f, Color.LTGRAY))
+        setContentView(root)
+    }
+}
+
+class MouseService : AccessibilityService() {
+    companion object { var instance: MouseService? = null }
+
+    private val h = Handler(Looper.getMainLooper())
+    private var view: View? = null
+    private var stroke: StrokeDescription? = null
+    private var busy = false
+    private var cx = 0f
+    private var cy = 0f
+    private var ax = 0f
+    private var ay = 0f
+    private val w get() = resources.displayMetrics.widthPixels.toFloat()
+    private val ht get() = resources.displayMetrics.heightPixels.toFloat()
+
+    override fun onServiceConnected() { instance = this }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+    override fun onDestroy() { hide(); instance = null; super.onDestroy() }
+
+    fun toggle() { if (view == null) show() else hide() }
+
+    private fun show() {
+        val v = object : View(this) {
+            override fun onWindowFocusChanged(f: Boolean) {
+                super.onWindowFocusChanged(f)
+                if (f) requestPointerCapture()
+            }
+        }
+        v.isFocusable = true
+        v.isFocusableInTouchMode = true
+        v.setOnCapturedPointerListener { _, e -> onMouse(e); true }
+        v.setOnKeyListener { _, k, ev ->
+            if (k == KeyEvent.KEYCODE_ESCAPE && ev.action == KeyEvent.ACTION_UP) { hide(); true } else false
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        getSystemService(WindowManager::class.java).addView(v, lp)
+        v.requestFocus()
+        view = v
+        Toast.makeText(this, "Mouse ativo. ESC para sair.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun hide() {
+        view?.let {
+            it.releasePointerCapture()
+            getSystemService(WindowManager::class.java).removeView(it)
+        }
+        view = null
+        stroke = null
+        busy = false
+    }
+
+    private fun onMouse(e: MotionEvent) {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+                val s = applicationContext.sens()
+                ax += e.x * s
+                ay += e.y * s
+                h.removeCallbacks(endRun)
+                if (!busy) send()
+                h.postDelayed(endRun, 100)
+            }
+            MotionEvent.ACTION_DOWN ->
+                if (e.buttonState and MotionEvent.BUTTON_PRIMARY != 0) tap(w * 0.88f, ht * 0.72f)
+        }
+    }
+
+    private fun send() {
+        if (abs(ax) < 0.5f && abs(ay) < 0.5f) return
+        val dx = ax; val dy = ay
+        ax = 0f; ay = 0f
+        if (stroke == null) { cx = w * 0.72f; cy = ht * 0.45f }
+        val tx = cx + dx
+        val ty = cy + dy
+        val nx = tx.coerceIn(w * 0.5f, w * 0.95f)
+        val ny = ty.coerceIn(ht * 0.1f, ht * 0.8f)
+        val edge = nx != tx || ny != ty
+        val p = Path().apply { moveTo(cx, cy); lineTo(nx, ny) }
+        cx = nx; cy = ny
+        go(p, 10, !edge)
+    }
+
+    private fun go(p: Path, dur: Long, cont: Boolean) {
+        val s = stroke?.continueStroke(p, 0, dur, cont) ?: StrokeDescription(p, 0, dur, cont)
+        stroke = if (cont) s else null
+        busy = true
+        val ok = dispatchGesture(
+            GestureDescription.Builder().addStroke(s).build(),
+            object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) { busy = false; send() }
+                override fun onCancelled(g: GestureDescription?) { busy = false; stroke = null }
+            }, null
+        )
+        if (!ok) { busy = false; stroke = null }
+    }
+
+    private val endRun = object : Runnable {
+        override fun run() {
+            if (busy) { h.postDelayed(this, 50); return }
+            if (stroke != null) {
+                go(Path().apply { moveTo(cx, cy); lineTo(cx + 0.1f, cy) }, 1, false)
+            }
+        }
+    }
+
+    private fun tap(x: Float, y: Float) {
+        val p = Path().apply { moveTo(x, y) }
+        dispatchGesture(
+            GestureDescription.Builder().addStroke(StrokeDescription(p, 0, 40)).build(), null, null
+        )
+    }
+}
+          
